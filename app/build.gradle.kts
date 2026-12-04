@@ -15,12 +15,12 @@ val releaseSigning = file("signing.properties").takeIf { it.exists() }?.let { f 
 }
 
 android {
-    namespace = "io.github.a422015028.screenshot"
+    namespace = "io.github.muort521.screenshot"
     compileSdk = 37
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "io.github.a422015028.screenshot"
+        applicationId = "io.github.muort521.screenshot"
         minSdk = 26
         targetSdk = 37
         versionCode = 35

@@ -1,4 +1,4 @@
-package io.github.a422015028.screenshot
+package io.github.muort521.screenshot
 
 import android.annotation.SuppressLint
 import android.app.Activity
