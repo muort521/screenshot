@@ -18,3 +18,4 @@ signing.properties
 
 # WorkBuddy 项目本地数据
 .workbuddy/
+xposed-repo-io.github.muort521.screenshot/
