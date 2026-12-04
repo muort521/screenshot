@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.a422015028.screenshot"
         minSdk = 26
         targetSdk = 37
-        versionCode = 34
-        versionName = "3.1.3"
+        versionCode = 35
+        versionName = "3.1.5"
     }
 
     signingConfigs {
