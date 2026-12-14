@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_description">强制允许截屏录屏</string>
+    <string name="app_description">强制允许截屏录屏，若某个 App 截屏仍是一块灰色或最近任务只显示白卡，请把它加入作用域后强杀重开</string>
 
 </resources>
