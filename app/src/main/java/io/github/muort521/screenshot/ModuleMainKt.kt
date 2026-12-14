@@ -1,8 +1,6 @@
 package io.github.muort521.screenshot
 
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.app.AlertDialog
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Process
@@ -60,6 +58,9 @@ class ModuleMainKt : XposedModule() {
         /** 设为 1 时完全恢复「所有虚拟显示都强制 SECURE」的旧行为（排障开关）。 */
         private const val PROP_DISABLE_SECURE_DISPLAY = "persist.sys.screenshot.disable_secure_display"
     }
+
+    /** 图层「跳过截屏」标记每次被清掉都记日志会刷屏，只记首次。 */
+    private val skipScreenshotLogged = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** 当前线程正在创建的是不是投屏显示；跨 hook（DisplayControl）传递放行决定。 */
     private val castDisplayInProgress = ThreadLocal<Boolean>()
@@ -181,6 +182,22 @@ class ModuleMainKt : XposedModule() {
             log(Log.ERROR, TAG, "hook WindowState failed", t)
         }
 
+        // 安全内容策略：WMS.screenCapture 会把 ScreenCaptureParams 里的
+        // mSecureContentPolicy(默认 0=REDACT) 原样塞进 DisplayCaptureArgs，
+        // 0 会导致安全图层被涂掉（截图全灰）。统一改成 1(CAPTURE)。
+        try {
+            hookSecureContentPolicy(classLoader)
+        } catch (t: Throwable) {
+            log(Log.ERROR, TAG, "hook SecureContentPolicy failed", t)
+        }
+
+        // SurfaceControl 事务级「跳过截屏」标记
+        try {
+            hookSkipScreenshot(classLoader)
+        } catch (t: Throwable) {
+            log(Log.ERROR, TAG, "hook SkipScreenshot failed", t)
+        }
+
         // oplus dumpsys
         try {
             hookOplus(classLoader)
@@ -239,11 +256,128 @@ class ModuleMainKt : XposedModule() {
                 hookOplusInfoMonitor(classLoader)
             }
             else -> {
+                // 客户端侧清理：把 FLAG_SECURE 从窗口和 SurfaceControl 上拿掉。
+                // 关键场景：整块 UI 都画在 SurfaceView 里（如 com.ss.android.ugc.aweme.yyds），
+                // 窗口的 FLAG_SECURE 会让 SurfaceView 子图层以 secure 创建
+                // （SurfaceFlinger 里是 "(Secure) ...（BLAST)#422 isSecure=true"），
+                // 这种图层只有 App 进程自己能改，system_server 侧无解。
                 try {
-                    hookOnResume()
-                } catch (ignored: Throwable) {
+                    hookAppSecure(classLoader)
+                } catch (t: Throwable) {
+                    log(Log.ERROR, TAG, "hook AppSecure failed", t)
+                }
+                try {
+                    hookSkipScreenshot(classLoader)
+                } catch (t: Throwable) {
+                    log(Log.ERROR, TAG, "hook SkipScreenshot(app) failed", t)
                 }
             }
+        }
+    }
+
+    private val FLAG_SECURE_BIT = 0x2000
+
+    private fun hookAppSecure(classLoader: ClassLoader) {
+        // 1) Window.addFlags / setFlags
+        try {
+            val windowClazz = classLoader.loadClass("android.view.Window")
+            for (m in windowClazz.declaredMethods) {
+                when (m.name) {
+                    "addFlags" -> hook(m).intercept { chain ->
+                        val args = chain.args.toTypedArray()
+                        args[0] = (args[0] as Int) and FLAG_SECURE_BIT.inv()
+                        chain.proceed(args)
+                    }
+                    "setFlags" -> hook(m).intercept { chain ->
+                        val args = chain.args.toTypedArray()
+                        val mask = args[1] as Int
+                        if ((mask and FLAG_SECURE_BIT) != 0) {
+                            args[0] = (args[0] as Int) and FLAG_SECURE_BIT.inv()
+                            args[1] = mask or FLAG_SECURE_BIT
+                        }
+                        chain.proceed(args)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (t !is ClassNotFoundException) {
+                log(Log.ERROR, TAG, "hook Window flags failed", t)
+            }
+        }
+
+        // 2) SurfaceControl.Builder.setSecure —— 真正决定图层安全性的地方
+        try {
+            val builderClazz = classLoader.loadClass("android.view.SurfaceControl\$Builder")
+            val setSecure = builderClazz.getDeclaredMethod("setSecure", Boolean::class.javaPrimitiveType)
+            hook(setSecure).intercept { chain ->
+                chain.proceed(arrayOf<Any?>(false))
+            }
+        } catch (ignored: ClassNotFoundException) {
+        } catch (ignored: NoSuchMethodException) {
+        } catch (t: Throwable) {
+            log(Log.ERROR, TAG, "hook SurfaceControl.setSecure failed", t)
+        }
+
+        // 3) SurfaceControl.Transaction.setSecure(SurfaceControl, boolean)
+        //    SurfaceView 真正下发安全标记走的是 Transaction，不是 Builder
+        try {
+            val txClazz = classLoader.loadClass("android.view.SurfaceControl\$Transaction")
+            for (m in txClazz.declaredMethods) {
+                if (m.name == "setSecure" && m.parameterTypes.size == 2) {
+                    hook(m).intercept { chain ->
+                        val args = chain.args.toTypedArray()
+                        args[1] = false
+                        chain.proceed(args)
+                    }
+                }
+            }
+        } catch (ignored: ClassNotFoundException) {
+        } catch (t: Throwable) {
+            log(Log.ERROR, TAG, "hook Transaction.setSecure failed", t)
+        }
+
+        // 4) SurfaceView.setSecure（部分机型/版本才有）
+        try {
+            val sv = classLoader.loadClass("android.view.SurfaceView")
+            val setSecure = sv.getDeclaredMethod("setSecure", Boolean::class.javaPrimitiveType)
+            hook(setSecure).intercept { chain ->
+                chain.proceed(arrayOf<Any?>(false))
+            }
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    /**
+     * Android 14+ 引入的 SurfaceControl 事务级「跳过截屏」标记：
+     *   SurfaceControl.Transaction#setSkipScreenshot(SurfaceControl, boolean)
+     * 图层带上这个标记后，屏幕上看得到、但 screencap / 录屏 / 小布识屏
+     * 等所有抓取路径都拿不到它（表现就是一块纯灰），而 isSecure 仍是 false。
+     * 这与 com.ss.android.ugc.aweme.yyds 的现场证据完全一致，这里统一强制关掉。
+     */
+    private fun hookSkipScreenshot(classLoader: ClassLoader) {
+        try {
+            val txClazz = classLoader.loadClass("android.view.SurfaceControl\$Transaction")
+            var hooked = 0
+            for (m in txClazz.declaredMethods) {
+                if (m.name != "setSkipScreenshot") continue
+                if (m.parameterTypes.size != 2) continue
+                hook(m).intercept { chain ->
+                    val args = chain.args.toTypedArray()
+                    if (args[1] == true) {
+                        args[1] = false
+                        // 每帧都会调用，只在首次命中时记一条 DEBUG，避免刷屏
+                        if (skipScreenshotLogged.compareAndSet(false, true)) {
+                            log(Log.DEBUG, TAG, "setSkipScreenshot(true) -> forced false")
+                        }
+                    }
+                    chain.proceed(args)
+                }
+                hooked++
+            }
+            if (hooked == 0) log(Log.ERROR, TAG, "setSkipScreenshot not found")
+        } catch (ignored: ClassNotFoundException) {
+        } catch (t: Throwable) {
+            log(Log.ERROR, TAG, "hook setSkipScreenshot failed", t)
         }
     }
 
@@ -305,35 +439,12 @@ class ModuleMainKt : XposedModule() {
 
     private fun hookWindowState(classLoader: ClassLoader) {
         val windowStateClazz = classLoader.loadClass("com.android.server.wm.WindowState")
-        val systemServerCl = windowStateClazz.classLoader
         val isSecureLockedMethod = windowStateClazz.getDeclaredMethod("isSecureLocked")
+        // 无条件返回 false：包括 setInitialSurfaceControlProperties / createSurfaceLocked
+        // 这两个“创建图层”的调用点，让 SurfaceControl 从一开始就不带 secure 标记。
+        // 旧实现在这两个调用点放行原始返回值，导致 onCreate 里就 addFlags(FLAG_SECURE)
+        // 的窗口（如 com.ss.android.ugc.aweme.yyds）图层天生 secure，截图时仍被涂灰。
         hook(isSecureLockedMethod).intercept { chain ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val walker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
-                val match = walker.walk { frames ->
-                    frames.anyMatch { frame ->
-                        frame.declaringClass != null &&
-                            frame.declaringClass.classLoader == systemServerCl &&
-                            (frame.methodName == "setInitialSurfaceControlProperties" ||
-                                frame.methodName == "createSurfaceLocked")
-                    }
-                }
-                if (match) return@intercept chain.proceed()
-            } else {
-                val stackTrace = Throwable().stackTrace
-                for (frame in stackTrace) {
-                    val name = frame.methodName
-                    try {
-                        if ((name == "setInitialSurfaceControlProperties" ||
-                                name == "createSurfaceLocked") &&
-                            classLoader.loadClass(frame.className).classLoader == systemServerCl
-                        ) {
-                            return@intercept chain.proceed()
-                        }
-                    } catch (ignored: ClassNotFoundException) {
-                    }
-                }
-            }
             return@intercept false
         }
     }
@@ -648,8 +759,49 @@ class ModuleMainKt : XposedModule() {
         }
     }
 
+    /**
+     * 强制把安全内容策略设为 CAPTURE(1)。
+     *
+     * 调用链（ColorOS 17 / Android 17 实测）：
+     *   com.oplus.screenshot TaskCapture
+     *     -> android.window.ScreenCapture.capture(ScreenCaptureParams, ...)
+     *     -> IWindowManager.screenCapture(...)
+     *     -> com.android.server.wm.WindowManagerService.screenCapture(...)
+     *        argsBuilder.setSecureContentPolicy(params.getSecureContentPolicy())
+     *     -> SystemServer 侧 DisplayCaptureArgs.Builder
+     *
+     * ScreenCaptureParams.Builder 里 mSecureContentPolicy 默认就是 0 = REDACT，
+     * 也就是“安全图层涂掉”，所以任何 FLAG_SECURE 窗口截出来都是灰的。
+     * 这里把 Builder 的 setSecureContentPolicy 全部改成 1 = CAPTURE。
+     */
+    private fun hookSecureContentPolicy(classLoader: ClassLoader) {
+        val builderClasses = listOf(
+            "android.window.ScreenCaptureInternal\$DisplayCaptureArgs\$Builder",
+            "android.window.ScreenCaptureInternal\$CaptureArgs\$Builder",
+            "android.window.ScreenCapture\$ScreenCaptureParams\$Builder",
+            "android.view.SurfaceControl\$CaptureArgs\$Builder"
+        )
+        for (name in builderClasses) {
+            try {
+                val clazz = classLoader.loadClass(name)
+                val method = clazz.getDeclaredMethod(
+                    "setSecureContentPolicy", Int::class.javaPrimitiveType
+                )
+                hook(method).intercept { chain ->
+                    val args = chain.args.toTypedArray()
+                    args[0] = 1
+                    chain.proceed(args)
+                }
+                log(Log.INFO, TAG, "forced secure content policy=CAPTURE on $name")
+            } catch (ignored: ClassNotFoundException) {
+            } catch (ignored: NoSuchMethodException) {
+            } catch (t: Throwable) {
+                log(Log.ERROR, TAG, "hook $name#setSecureContentPolicy failed", t)
+            }
+        }
+    }
+
     private fun hookOplus(classLoader: ClassLoader) {
-        // caller: com.android.server.wm.OplusLongshotWindowDump#dumpWindows
         val longshotMainClazz = classLoader.loadClass("com.android.server.wm.OplusLongshotMainWindow")
         hookMethods(longshotMainClazz, XposedInterface.Hooker { false }, "hasSecure")
     }
@@ -664,19 +816,5 @@ class ModuleMainKt : XposedModule() {
         clazz.declaredMethods
             .filter { list.contains(it.name) }
             .forEach { hook(it).intercept(hooker) }
-    }
-
-    private fun hookOnResume() {
-        val method = Activity::class.java.getDeclaredMethod("onResume")
-        hook(method).intercept { chain ->
-            val activity = chain.thisObject as Activity
-            AlertDialog.Builder(activity)
-                .setTitle("Enable Screenshot")
-                .setMessage("Incorrect module usage, remove this app from scope.")
-                .setCancelable(false)
-                .setPositiveButton("OK") { _, _ -> System.exit(0) }
-                .show()
-            chain.proceed()
-        }
     }
 }
