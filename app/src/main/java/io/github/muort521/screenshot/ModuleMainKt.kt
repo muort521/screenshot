@@ -271,6 +271,13 @@ class ModuleMainKt : XposedModule() {
                 } catch (t: Throwable) {
                     log(Log.ERROR, TAG, "hook SkipScreenshot(app) failed", t)
                 }
+                // 最近任务缩略图是另一条开关：Activity.setRecentsScreenshotEnabled(false)
+                // 会让 system_server 不给该任务拍快照，最近任务里只剩一张空白卡片。
+                try {
+                    hookRecentsScreenshot(classLoader)
+                } catch (t: Throwable) {
+                    log(Log.ERROR, TAG, "hook RecentsScreenshot failed", t)
+                }
             }
         }
     }
@@ -378,6 +385,28 @@ class ModuleMainKt : XposedModule() {
         } catch (ignored: ClassNotFoundException) {
         } catch (t: Throwable) {
             log(Log.ERROR, TAG, "hook setSkipScreenshot failed", t)
+        }
+    }
+
+    /**
+     * Activity#setRecentsScreenshotEnabled(false) 是「最近任务不给我拍缩略图」的开关。
+     * 它和 FLAG_SECURE、图层 skipScreenshot 都不是一回事：system_server 侧的
+     * TaskSnapshotController 依据这个状态直接跳过抓取，最近任务里就是一张空白卡。
+     * 这里在客户端把它一律改回 true，从源头不产生这个状态。
+     */
+    private fun hookRecentsScreenshot(classLoader: ClassLoader) {
+        try {
+            val activityClazz = classLoader.loadClass("android.app.Activity")
+            val method = activityClazz.getDeclaredMethod(
+                "setRecentsScreenshotEnabled", Boolean::class.javaPrimitiveType
+            )
+            hook(method).intercept { chain ->
+                chain.proceed(arrayOf<Any?>(true))
+            }
+        } catch (ignored: ClassNotFoundException) {
+        } catch (ignored: NoSuchMethodException) {
+        } catch (t: Throwable) {
+            log(Log.ERROR, TAG, "hook setRecentsScreenshotEnabled failed", t)
         }
     }
 
